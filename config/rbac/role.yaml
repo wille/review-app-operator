@@ -10,18 +10,10 @@ rules:
   - services
   verbs:
   - create
-  - delete
   - get
   - list
   - patch
-  - update
   - watch
-- apiGroups:
-  - ""
-  resources:
-  - services/status
-  verbs:
-  - get
 - apiGroups:
   - apps
   resources:
@@ -32,38 +24,26 @@ rules:
   - get
   - list
   - patch
-  - update
   - watch
-- apiGroups:
-  - apps
-  resources:
-  - deployments/status
-  verbs:
-  - get
 - apiGroups:
   - coordination.k8s.io
   resources:
   - leases
   verbs:
   - create
-  - delete
   - get
   - list
   - patch
-  - update
   - watch
 - apiGroups:
   - reviewapps.william.nu
   resources:
   - pullrequests
-  - reviewappconfigs
   verbs:
-  - create
   - delete
   - get
   - list
   - patch
-  - update
   - watch
 - apiGroups:
   - reviewapps.william.nu
@@ -76,8 +56,14 @@ rules:
   - reviewapps.william.nu
   resources:
   - pullrequests/status
-  - reviewappconfigs/status
+  verbs:
+  - patch
+- apiGroups:
+  - reviewapps.william.nu
+  resources:
+  - reviewappconfigs
   verbs:
   - get
+  - list
   - patch
-  - update
+  - watch

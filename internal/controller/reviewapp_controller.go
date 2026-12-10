@@ -38,8 +38,7 @@ type ReviewAppConfigReconciler struct {
 	Scheme *runtime.Scheme
 }
 
-// +kubebuilder:rbac:groups=reviewapps.william.nu,resources=reviewappconfigs,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=reviewapps.william.nu,resources=reviewappconfigs/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=reviewapps.william.nu,resources=reviewappconfigs,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups=reviewapps.william.nu,resources=reviewappconfigs/finalizers,verbs=update
 
 // Reconcile removes the finalizer that earlier versions added to ReviewAppConfigs

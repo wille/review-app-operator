@@ -22,7 +22,7 @@ import (
 // forwarder renews it when the deployment is visited, and the deployment runs while the Lease is
 // held: until it was last renewed plus scaleDownAfter, which is the duration of the Lease.
 
-// +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;list;watch;create;patch
 
 // scaleDownAfter is how long a deployment runs after it was last active, or 0 to keep it running
 func scaleDownAfter(reviewApp *reviewapps.ReviewAppConfig, spec reviewapps.Deployments) time.Duration {

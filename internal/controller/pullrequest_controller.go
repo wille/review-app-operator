@@ -62,15 +62,13 @@ type PullRequestReconciler struct {
 	APIReader client.Reader
 }
 
-// +kubebuilder:rbac:groups=reviewapps.william.nu,resources=pullrequests,verbs=get;list;watch;create;update;patch
-// +kubebuilder:rbac:groups=reviewapps.william.nu,resources=pullrequests/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=reviewapps.william.nu,resources=pullrequests,verbs=get;list;watch;patch
+// +kubebuilder:rbac:groups=reviewapps.william.nu,resources=pullrequests/status,verbs=patch
 // +kubebuilder:rbac:groups=reviewapps.william.nu,resources=pullrequests/finalizers,verbs=update
 
-// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=apps,resources=deployments/status,verbs=get
+// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;patch;delete
 
-// +kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=core,resources=services/status,verbs=get
+// +kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;patch
 
 func (r *PullRequestReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := log.FromContext(ctx)
@@ -97,13 +95,16 @@ func (r *PullRequestReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	// we take ownership here if it's missing
 	if !controllerutil.HasControllerReference(pr) {
 		log.Info("Taking ownership of", "PullRequest", pr.Name)
+
+		// Patched, as the webhook updates the status right after it creates the PullRequest, which
+		// conflicts with an update of the PullRequest that was read before
+		patch := client.MergeFrom(pr.DeepCopy())
 		if err := ctrl.SetControllerReference(&reviewApp, pr, r.Scheme); err != nil {
 			return ctrl.Result{}, err
 		}
-		if err := r.Update(ctx, pr); err != nil {
+		if err := r.Patch(ctx, pr, patch); err != nil {
 			return ctrl.Result{}, err
 		}
-		// return ctrl.Result{ }, nil
 	}
 
 	// Deployments owned by this PullRequest

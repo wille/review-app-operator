@@ -18,11 +18,15 @@ package controller
 
 import (
 	"context"
+	"os"
+	"strings"
 	"testing"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	rbacv1 "k8s.io/api/rbac/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -31,6 +35,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	"sigs.k8s.io/yaml"
 
 	reviewapps "github.com/wille/review-app-operator/api/v1alpha1"
 	// +kubebuilder:scaffold:imports
@@ -67,7 +72,11 @@ var _ = BeforeSuite(func() {
 
 	// +kubebuilder:scaffold:scheme
 
-	k8sManager, err := ctrl.NewManager(cfg, ctrl.Options{
+	// The tests can do anything, and the controller only what the chart permits
+	k8sClient, err = client.New(cfg, client.Options{Scheme: scheme.Scheme})
+	Expect(err).NotTo(HaveOccurred())
+
+	k8sManager, err := ctrl.NewManager(controllerUser(), ctrl.Options{
 		Scheme: scheme.Scheme,
 		Metrics: metricsserver.Options{
 			BindAddress: "0",
@@ -92,8 +101,6 @@ var _ = BeforeSuite(func() {
 	err = SetupHostIndex(k8sManager)
 	Expect(err).NotTo(HaveOccurred())
 
-	k8sClient = k8sManager.GetClient()
-
 	ctx, cancel = context.WithCancel(context.Background())
 	go func() {
 		defer GinkgoRecover()
@@ -102,6 +109,53 @@ var _ = BeforeSuite(func() {
 	}()
 
 	Expect(k8sManager.GetCache().WaitForCacheSync(ctx)).To(BeTrue())
+})
+
+// controllerUser returns the config of a user with the permissions of the controller in the chart, so
+// that the tests fail without the permissions that it needs
+func controllerUser() *rest.Config {
+	GinkgoHelper()
+
+	user, err := testEnv.AddUser(envtest.User{Name: "controller"}, nil)
+	Expect(err).NotTo(HaveOccurred())
+
+	role := &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "controller"}, Rules: chartRules()}
+	Expect(k8sClient.Create(context.Background(), role)).To(Succeed())
+	Expect(k8sClient.Create(context.Background(), &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "controller"},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: role.Name},
+		Subjects:   []rbacv1.Subject{{APIGroup: rbacv1.GroupName, Kind: rbacv1.UserKind, Name: "controller"}},
+	})).To(Succeed())
+
+	return user.Config()
+}
+
+// chartRules returns the permissions of the controller in the chart
+func chartRules() []rbacv1.PolicyRule {
+	GinkgoHelper()
+
+	template, err := os.ReadFile("../../chart/templates/manager-rbac.yaml")
+	Expect(err).NotTo(HaveOccurred())
+	_, rules, found := strings.Cut(string(template), "\nrules:\n")
+	Expect(found).To(BeTrue())
+	rules, _, found = strings.Cut(rules, "\n{{")
+	Expect(found).To(BeTrue())
+
+	var policyRules []rbacv1.PolicyRule
+	Expect(yaml.UnmarshalStrict([]byte(rules), &policyRules)).To(Succeed())
+	Expect(policyRules).NotTo(BeEmpty())
+	return policyRules
+}
+
+var _ = Describe("Permissions", func() {
+	It("are the same in the chart as those that are generated from the code", func() {
+		data, err := os.ReadFile("../../config/rbac/role.yaml")
+		Expect(err).NotTo(HaveOccurred())
+		var role rbacv1.ClusterRole
+		Expect(yaml.UnmarshalStrict(data, &role)).To(Succeed())
+
+		Expect(chartRules()).To(ConsistOf(role.Rules))
+	})
 })
 
 var _ = AfterSuite(func() {

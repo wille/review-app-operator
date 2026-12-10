@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"context"
 	"strings"
 	"time"
 
@@ -29,7 +30,11 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/scheme"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	reviewapps "github.com/wille/review-app-operator/api/v1alpha1"
 	"github.com/wille/review-app-operator/internal/utils"
@@ -408,6 +413,58 @@ var _ = Describe("PullRequest Controller", func() {
 		})
 	})
 
+	// The webhook updates the status of a PullRequest right after it creates it
+	It("takes ownership of a PullRequest that changes meanwhile", func() {
+		reviewApp := &reviewapps.ReviewAppConfig{
+			ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: "default", UID: "app"},
+			Spec: reviewapps.ReviewAppConfigSpec{Deployments: []reviewapps.Deployments{{
+				Name:                "web",
+				TargetContainerName: "app",
+				TargetContainerPort: 8080,
+				HostTemplates:       []string{"{{.BranchName}}.example.com"},
+				Template:            corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "nginx"}}}},
+			}}},
+		}
+		pr := &reviewapps.PullRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "app-feature", Namespace: "default", UID: "app-feature"},
+			Spec:       reviewapps.PullRequestSpec{ReviewAppConfigRef: "app", BranchName: "feature"},
+		}
+
+		changed := false
+		c := fake.NewClientBuilder().
+			WithScheme(scheme.Scheme).
+			WithObjects(reviewApp, pr).
+			WithStatusSubresource(pr).
+			WithIndex(&appsv1.Deployment{}, pullRequestOwnerKey, func(client.Object) []string { return nil }).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if err := c.Get(ctx, key, obj, opts...); err != nil {
+						return err
+					}
+
+					// Changes after the controller read it
+					if read, ok := obj.(*reviewapps.PullRequest); ok && !changed {
+						changed = true
+						webhook := read.DeepCopy()
+						webhook.Status.PullRequestNumber = 42
+						return c.Status().Update(ctx, webhook)
+					}
+					return nil
+				},
+			}).
+			Build()
+
+		_, err := (&PullRequestReconciler{Client: c, Scheme: scheme.Scheme}).
+			Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(pr)})
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(changed).To(BeTrue())
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(pr), pr)).To(Succeed())
+		Expect(metav1.IsControlledBy(pr, reviewApp)).To(BeTrue())
+		Expect(pr.Status.PullRequestNumber).To(Equal(42))
+		Expect(pr.Status.URL).To(Equal("https://feature.example.com"))
+	})
+
 	Context("When the ReviewAppConfig of a review app changes", func() {
 		const namespace = "default"
 
@@ -477,6 +534,48 @@ var _ = Describe("PullRequest Controller", func() {
 				return k8sClient.Update(ctx, &latest)
 			}, 10*time.Second, 250*time.Millisecond).Should(Succeed())
 		}
+
+		It("sends requests to another port right away", func() {
+			updateReviewApp(func(reviewApp *reviewapps.ReviewAppConfig) {
+				reviewApp.Spec.Deployments[0].TargetContainerPort = 9090
+			})
+
+			Eventually(func(g Gomega) {
+				var service corev1.Service
+				g.Expect(k8sClient.Get(ctx, deployNN, &service)).To(Succeed())
+				g.Expect(service.Spec.Ports[0].TargetPort.IntValue()).To(Equal(9090))
+			}, 10*time.Second, 250*time.Millisecond).Should(Succeed())
+		})
+
+		It("replaces a deployment that is renamed", func() {
+			renamed := metav1.ObjectMeta{Name: utils.GetDeploymentName(reviewApp, pr, "api"), Namespace: namespace}
+			DeferCleanup(func() {
+				for _, obj := range []client.Object{&appsv1.Deployment{ObjectMeta: renamed}, &corev1.Service{ObjectMeta: renamed}, &coordinationv1.Lease{ObjectMeta: renamed}} {
+					Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, obj))).To(Succeed())
+				}
+			})
+
+			updateReviewApp(func(reviewApp *reviewapps.ReviewAppConfig) {
+				reviewApp.Spec.Deployments[0].Name = "api"
+			})
+
+			Eventually(func(g Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: renamed.Name}, &appsv1.Deployment{})).To(Succeed())
+				g.Expect(errors.IsNotFound(k8sClient.Get(ctx, deployNN, &appsv1.Deployment{}))).To(BeTrue())
+			}, 10*time.Second, 250*time.Millisecond).Should(Succeed())
+		})
+
+		It("changes the scaleDownAfter of the Lease right away", func() {
+			updateReviewApp(func(reviewApp *reviewapps.ReviewAppConfig) {
+				reviewApp.Spec.ScaleDownAfter = metav1.Duration{Duration: time.Hour}
+			})
+
+			Eventually(func(g Gomega) {
+				var lease coordinationv1.Lease
+				g.Expect(k8sClient.Get(ctx, deployNN, &lease)).To(Succeed())
+				g.Expect(lease.Spec.LeaseDurationSeconds).To(HaveValue(BeEquivalentTo(3600)))
+			}, 10*time.Second, 250*time.Millisecond).Should(Succeed())
+		})
 
 		It("rolls out the change with the next image that is pushed", func() {
 			deploy := &appsv1.Deployment{}

@@ -4,19 +4,17 @@ metadata:
   name: {{ include "chart.fullname" . }}-manager-role
   labels:
   {{- include "chart.labels" . | nindent 4 }}
+# Keep in step with config/rbac/role.yaml, which is generated from the code
 rules:
-# The Leases record the visits to review app deployments
 - apiGroups:
-  - coordination.k8s.io
+  - ""
   resources:
-  - leases
+  - services
   verbs:
   - create
-  - delete
   - get
   - list
   - patch
-  - update
   - watch
 - apiGroups:
   - apps
@@ -28,48 +26,34 @@ rules:
   - get
   - list
   - patch
-  - update
   - watch
+# The Leases record the visits to review app deployments
 - apiGroups:
-  - apps
+  - coordination.k8s.io
   resources:
-  - deployments/status
-  verbs:
-  - get
-- apiGroups:
-  - ""
-  resources:
-  - services
+  - leases
   verbs:
   - create
-  - delete
   - get
   - list
   - patch
-  - update
   - watch
-- apiGroups:
-  - ""
-  resources:
-  - services/status
-  verbs:
-  - get
 - apiGroups:
   - reviewapps.william.nu
   resources:
   - pullrequests
   verbs:
-  - create
   - delete
   - get
   - list
   - patch
-  - update
   - watch
+# To own resources, where the OwnerReferencesPermissionEnforcement admission plugin is enabled
 - apiGroups:
   - reviewapps.william.nu
   resources:
   - pullrequests/finalizers
+  - reviewappconfigs/finalizers
   verbs:
   - update
 - apiGroups:
@@ -77,35 +61,17 @@ rules:
   resources:
   - pullrequests/status
   verbs:
-  - get
   - patch
-  - update
+# Patched to remove the finalizer of earlier versions
 - apiGroups:
   - reviewapps.william.nu
   resources:
   - reviewappconfigs
   verbs:
-  - create
-  - delete
   - get
   - list
   - patch
-  - update
   - watch
-- apiGroups:
-  - reviewapps.william.nu
-  resources:
-  - reviewappconfigs/finalizers
-  verbs:
-  - update
-- apiGroups:
-  - reviewapps.william.nu
-  resources:
-  - reviewappconfigs/status
-  verbs:
-  - get
-  - patch
-  - update
 
 {{ $fullname := include "chart.fullname" . }}
 {{ $labels := include "chart.labels" . }}
