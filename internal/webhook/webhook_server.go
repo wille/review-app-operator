@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-logr/logr"
+	"golang.org/x/net/netutil"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
@@ -93,26 +95,67 @@ type WebhookServer struct {
 }
 
 func (wh WebhookServer) Start(ctx context.Context) error {
-	handler := http.NewServeMux()
-	handler.Handle("/v1", wh)
-
 	ln, err := net.Listen("tcp", wh.Addr)
 	if err != nil {
 		return err
 	}
 
-	srv := &http.Server{Handler: handler, ReadHeaderTimeout: readHeaderTimeout}
-	err = utils.Serve(ctx, ln, srv, wh.Serving, wh.ShutdownTimeout)
+	// Count from 0, so that the first refusals for a reason are an increase too
+	for _, reason := range metrics.RefusedReasons {
+		metrics.Refused.WithLabelValues(reason)
+	}
+
+	err = utils.Serve(ctx, netutil.LimitListener(ln, maxConnections), wh.httpServer(), wh.Serving, wh.ShutdownTimeout)
 	log.Info("Stopped webhook server")
 	return err
 }
 
-// maxWebhookBodyBytes is the maximum size of a webhook request body we are
-// willing to buffer before authenticating the request.
-const maxWebhookBodyBytes = 1 << 20 // 1 MiB
+// httpServer returns the server of the webhook, with limits for clients that aren't authenticated
+func (wh WebhookServer) httpServer() *http.Server {
+	handler := http.NewServeMux()
+	handler.Handle("/v1", wh)
+	handler.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Connection", "close")
+		http.NotFound(w, r)
+	})
 
-// readHeaderTimeout limits how long clients may take to send the request headers
-const readHeaderTimeout = 10 * time.Second
+	return &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: readHeaderTimeout,
+		// Doesn't limit how long deploys stream their progress, after the request is read
+		ReadTimeout:    readTimeout,
+		IdleTimeout:    idleTimeout,
+		MaxHeaderBytes: maxHeaderBytes,
+	}
+}
+
+// The limits keep clients that aren't authenticated from using up the memory of the webhook, which
+// would end the deploys that it streams the progress of
+const (
+	// maxConnections is how many connections the webhook serves at once, with one for every deploy
+	// that is in progress
+	maxConnections = 250
+
+	// maxWebhookBodyBytes is the maximum size of a request body
+	maxWebhookBodyBytes = 16 << 10 // 16 KiB
+
+	// maxHeaderBytes is the maximum size of the request headers, with the ID token
+	maxHeaderBytes = 16 << 10 // 16 KiB
+
+	// readHeaderTimeout limits how long clients may take to send the request headers
+	readHeaderTimeout = 5 * time.Second
+
+	// readTimeout limits how long clients may take to send the request
+	readTimeout = 10 * time.Second
+
+	// idleTimeout is longer than proxies keep idle connections, as they otherwise fail requests that
+	// they send on a connection while it is closed
+	idleTimeout = 15 * time.Minute
+)
+
+// lookupTimeout limits how long the webhook waits for the ReviewAppConfigs of a namespace that it
+// can't read, like without permission to
+var lookupTimeout = 5 * time.Second
 
 // maxWebhookAge is how long after it was signed a webhook is accepted, allowing for clock skew
 const maxWebhookAge = 5 * time.Minute
@@ -135,34 +178,146 @@ func validateReplay(webhook WebhookBody, method string, now time.Time) error {
 	return nil
 }
 
-// authenticate returns the claims of the GitHub Actions ID token that the request is authorized
-// with, or nil for a request that is signed with the webhook secret
-func (wh WebhookServer) authenticate(body []byte, r *http.Request) (*githubClaims, error) {
+// deployRequest is a request that may deploy or delete a review app
+type deployRequest struct {
+	webhook   WebhookBody
+	reviewApp *reviewapps.ReviewAppConfig
+
+	// number is the pull request whose review app the request may deploy and delete, or 0 for any.
+	// The webhook secret allows every review app, and an ID token only the review app of its pull
+	// request, as it doesn't prove that the branch is in the repository: pull requests from forks
+	// have the branch names of the fork
+	number int
+}
+
+// authenticate returns the claims of the GitHub Actions ID token that a request is authorized with, or
+// nil for a request that is signed with the webhook secret, and the body of the request
+func (wh WebhookServer) authenticate(w http.ResponseWriter, r *http.Request) (*githubClaims, []byte, error) {
 	if rawToken, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
 		if wh.IDTokens == nil {
-			return nil, errors.New("deploys can't authenticate with ID tokens, as the webhook has no ID token issuer")
+			return nil, nil, unauthorized(metrics.RefusedIDToken,
+				errors.New("deploys can't authenticate with ID tokens, as the webhook has no ID token issuer"))
 		}
 
 		claims, err := wh.IDTokens.verify(r.Context(), rawToken)
 		if err != nil {
-			return nil, fmt.Errorf("invalid ID token: %w", err)
+			return nil, nil, unauthorized(metrics.RefusedIDToken, fmt.Errorf("invalid ID token: %w", err))
 		}
-		return &claims, nil
+
+		body, err := readBody(w, r)
+		if err != nil {
+			return &claims, nil, forbidden(metrics.RefusedBody, err)
+		}
+		return &claims, body, nil
 	}
 
 	if wh.WebhookSecret == "" {
-		return nil, errors.New("deploys can't authenticate with the webhook secret, only with GitHub Actions ID tokens")
+		return nil, nil, unauthorized(metrics.RefusedUnauthenticated,
+			errors.New("deploys can't authenticate with the webhook secret, only with GitHub Actions ID tokens"))
+	}
+	if r.Header.Get(signatureHeader) == "" {
+		return nil, nil, unauthorized(metrics.RefusedUnauthenticated, errors.New("neither an ID token nor a signature"))
 	}
 
-	if err := wh.validateWebhook(body, r); err != nil {
-		// Don't tell why the signature is invalid
-		return nil, errors.New("invalid signature")
+	body, err := readBody(w, r)
+	if err != nil {
+		return nil, nil, unauthorized(metrics.RefusedBody, err)
 	}
-	return nil, nil
+	if err := wh.validateWebhook(body, r); err != nil {
+		return nil, nil, unauthorized(metrics.RefusedSignature, err)
+	}
+	return nil, body, nil
 }
 
+func readBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxWebhookBodyBytes))
+	if err != nil {
+		return nil, fmt.Errorf("error reading body: %w", err)
+	}
+	return body, nil
+}
+
+// authorize returns what a request may deploy or delete, or the refusal of a request that may not.
+// It adds who the request is from to log
+func (wh WebhookServer) authorize(w http.ResponseWriter, r *http.Request, log *logr.Logger) (*deployRequest, error) {
+	if r.Method != http.MethodPost && r.Method != http.MethodDelete {
+		w.Header().Set("Allow", "POST, DELETE")
+		return nil, explained(http.StatusMethodNotAllowed, metrics.RefusedMethod, errors.New("method not allowed"))
+	}
+
+	claims, body, err := wh.authenticate(w, r)
+	if claims != nil {
+		*log = log.WithValues(claims.logValues()...)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	// Anyone can get an ID token for a repository of their own. Until the repository is one that may
+	// deploy, requests are refused alike, so that they don't tell which ReviewAppConfigs exist
+	deny := explained
+	if claims != nil {
+		deny = func(_ int, reason string, err error) *refusal { return forbidden(reason, err) }
+	}
+
+	var webhook WebhookBody
+	if err := json.Unmarshal(body, &webhook); err != nil {
+		return nil, deny(http.StatusBadRequest, metrics.RefusedBody, fmt.Errorf("error unmarshalling body: %w", err))
+	}
+
+	lookupCtx, cancel := context.WithTimeout(r.Context(), lookupTimeout)
+	defer cancel()
+
+	reviewApp := &reviewapps.ReviewAppConfig{}
+	if err := wh.Get(lookupCtx, types.NamespacedName{
+		Name:      webhook.ReviewAppConfigName,
+		Namespace: webhook.ReviewAppConfigNamespace,
+	}, reviewApp); err != nil {
+		if lookupCtx.Err() != nil {
+			return nil, fmt.Errorf("getting the ReviewAppConfig in time: %w", err)
+		}
+
+		// Refuse to create a PullRequest without a ReviewAppConfig, also when the operator doesn't
+		// watch its namespace
+		return nil, deny(http.StatusNotFound, metrics.RefusedReviewApp, fmt.Errorf("review app not found: %w", err))
+	}
+
+	// The webhook secret allows every review app
+	number := 0
+
+	// An ID token only allows deploys of the pull requests of the repositories of the ReviewAppConfig
+	if claims != nil {
+		number, err = authorizeIDToken(reviewApp, *claims, webhook, r.Method)
+		if err != nil {
+			countDeploy(r.Method, reviewApp, metrics.DeployRejected)
+
+			if errors.Is(err, errRepositoryNotAllowed) {
+				return nil, forbidden(metrics.RefusedRepository, err)
+			}
+			return nil, explained(http.StatusForbidden, metrics.RefusedPullRequest, err)
+		}
+	}
+
+	if err := validateReplay(webhook, r.Method, time.Now()); err != nil {
+		return nil, explained(http.StatusUnauthorized, metrics.RefusedReplay, err)
+	}
+
+	return &deployRequest{webhook: webhook, reviewApp: reviewApp, number: number}, nil
+}
+
+// countDeploy counts a deploy by its result. They are only counted for ReviewAppConfigs that exist, so
+// that requests can't add labels
+func countDeploy(method string, reviewApp *reviewapps.ReviewAppConfig, result string) {
+	if method == http.MethodPost {
+		metrics.Deploys.WithLabelValues(reviewApp.Name, result).Inc()
+	}
+}
+
+// signatureHeader has the signature of a request that is signed with the webhook secret
+const signatureHeader = "X-Hub-Signature-256"
+
 func (wh WebhookServer) validateWebhook(body []byte, r *http.Request) error {
-	signature := r.Header.Get("x-hub-signature-256")
+	signature := r.Header.Get(signatureHeader)
 
 	_hmac := hmac.New(sha256.New, []byte(wh.WebhookSecret))
 
@@ -180,78 +335,22 @@ func (wh WebhookServer) validateWebhook(body []byte, r *http.Request) error {
 }
 
 func (wh WebhookServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	defer func() { _ = r.Body.Close() }()
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxWebhookBodyBytes))
-
 	w.Header().Set("Accept", "application/json")
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 
+	requestID := newRequestID()
+	log := requestLogger(r, requestID)
+
+	request, err := wh.authorize(w, r, &log)
 	if err != nil {
-		http.Error(w, "Error reading body", http.StatusInternalServerError)
+		refuse(w, log, requestID, err)
 		return
 	}
+	webhook, reviewApp, number := request.webhook, request.reviewApp, request.number
 
-	claims, err := wh.authenticate(body, r)
-	if err != nil {
-		log.Error(err, "Unauthenticated webhook")
-		http.Error(w, err.Error(), http.StatusUnauthorized)
-		return
-	}
-
-	var webhook WebhookBody
-	if err := json.Unmarshal(body, &webhook); err != nil {
-		log.Error(err, "Error unmarshalling body")
-		http.Error(w, "Error unmarshalling body", http.StatusBadRequest)
-		return
-	}
-
-	if err := validateReplay(webhook, r.Method, time.Now()); err != nil {
-		log.Error(err, "Rejected webhook", "method", r.Method)
-		http.Error(w, err.Error(), http.StatusUnauthorized)
-		return
-	}
-
-	reviewApp := reviewapps.ReviewAppConfig{}
-	if err := wh.Get(context.TODO(), types.NamespacedName{
-		Name:      webhook.ReviewAppConfigName,
-		Namespace: webhook.ReviewAppConfigNamespace,
-	}, &reviewApp); err != nil {
-		// Refuse to create a PullRequest if there is no valid ReviewAppConfig in reviewAppRef
-		if apierrors.IsNotFound(err) {
-			log.Error(nil, "Review app not found", "name", webhook.ReviewAppConfigName)
-			http.Error(w, "Review app not found", http.StatusNotFound)
-			return
-		}
-
-		// For example when the review app namespace is not watched by the operator
-		log.Error(err, "Error getting review app")
-		http.Error(w, "Error getting review app: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	// Deploys are only counted for ReviewAppConfigs that exist, so that requests can't add labels
 	deployed := func(result string) {
-		if r.Method == http.MethodPost {
-			metrics.Deploys.WithLabelValues(reviewApp.Name, result).Inc()
-		}
-	}
-
-	// The pull request whose review app the webhook may deploy and delete, or 0 for any. The
-	// webhook secret allows every review app, and an ID token only the review app of its pull
-	// request, as it doesn't prove that the branch is in the repository: pull requests from forks
-	// have the branch names of the fork
-	number := 0
-
-	// An ID token only allows deploys of the pull requests of the repositories of the ReviewAppConfig
-	if claims != nil {
-		number, err = authorizeIDToken(&reviewApp, *claims, webhook, r.Method)
-		if err != nil {
-			log.Error(err, "Forbidden webhook", "repository", claims.Repository)
-			deployed(metrics.DeployRejected)
-			http.Error(w, err.Error(), http.StatusForbidden)
-			return
-		}
+		countDeploy(r.Method, reviewApp, result)
 	}
 
 	pullRequestResourceName := utils.GetResourceName(reviewApp.Name, webhook.BranchName)
@@ -302,7 +401,7 @@ func (wh WebhookServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			r.Context(),
 			wh.Client,
 			podInspector{reader: wh.PodReader, logs: wh.PodLogs},
-			&reviewApp,
+			reviewApp,
 			webhook,
 			number,
 			w,
@@ -320,7 +419,7 @@ func (wh WebhookServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		urls, err := utils.GetURLs(reviewApp, *pr)
+		urls, err := utils.GetURLs(*reviewApp, *pr)
 		if err != nil {
 			log.Error(err, "Error creating deployment url from template")
 			deployed(metrics.DeployFailed)
@@ -345,10 +444,6 @@ func (wh WebhookServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		_, _ = w.Write([]byte("Review App URL: " + deploymentUrl))
-		return
-	default:
-		w.Header().Set("Allow", "POST, DELETE")
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 }

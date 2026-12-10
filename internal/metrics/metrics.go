@@ -57,6 +57,13 @@ var (
 		Help: "Deploys of the webhook, by result: succeeded, failed, or rejected for the ID token",
 	}, []string{ReviewAppConfig, "result"})
 
+	// Refused counts the requests that the webhook refused by why, before they deployed anything
+	Refused = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "review_app_webhook_refused_total",
+		Help: "Requests that the webhook refused, by reason: method, unauthenticated, id_token, signature, repository, " +
+			"review_app, pull_request, replay or body",
+	}, []string{"reason"})
+
 	// DeployDuration observes how long deploys took until the review app ran the new image
 	DeployDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "review_app_deploy_duration_seconds",
@@ -72,6 +79,34 @@ const (
 	DeployRejected  = "rejected"
 )
 
+// The reasons that the webhook refuses requests for
+const (
+	// RefusedMethod is a method other than POST and DELETE
+	RefusedMethod = "method"
+	// RefusedUnauthenticated is neither an ID token nor a signature that the webhook accepts
+	RefusedUnauthenticated = "unauthenticated"
+	// RefusedIDToken is an ID token that isn't valid, like a forged one
+	RefusedIDToken = "id_token"
+	// RefusedSignature is a request that isn't signed with the webhook secret
+	RefusedSignature = "signature"
+	// RefusedReviewApp is a ReviewAppConfig that doesn't exist
+	RefusedReviewApp = "review_app"
+	// RefusedRepository is the ID token of a repository that the ReviewAppConfig doesn't allow
+	RefusedRepository = "repository"
+	// RefusedPullRequest is the ID token of something other than the pull request of the deploy
+	RefusedPullRequest = "pull_request"
+	// RefusedReplay is a request that was signed for another method, or too long ago
+	RefusedReplay = "replay"
+	// RefusedBody is a body that isn't a deploy
+	RefusedBody = "body"
+)
+
+// RefusedReasons are the reasons that the webhook refuses requests for
+var RefusedReasons = []string{
+	RefusedMethod, RefusedUnauthenticated, RefusedIDToken, RefusedSignature, RefusedRepository,
+	RefusedReviewApp, RefusedPullRequest, RefusedReplay, RefusedBody,
+}
+
 func init() {
-	ctrlmetrics.Registry.MustRegister(Requests, StartWait, StartTimeouts, Scaled, Deleted, Deploys, DeployDuration)
+	ctrlmetrics.Registry.MustRegister(Requests, StartWait, StartTimeouts, Scaled, Deleted, Deploys, Refused, DeployDuration)
 }

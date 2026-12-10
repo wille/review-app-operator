@@ -260,6 +260,31 @@ var _ = Describe("Deploy webhook", func() {
 		Entry("without a method and timestamp", map[string]any{"reviewAppName": "app", "reviewAppNamespace": "default", "branchName": "feature"}),
 	)
 
+	It("refuses other methods", func() {
+		rec := serve(http.MethodGet, webhookBody(http.MethodGet, time.Now()))
+
+		Expect(rec.Code).To(Equal(http.StatusMethodNotAllowed))
+		Expect(rec.Header().Get("Allow")).To(Equal("POST, DELETE"))
+	})
+
+	It("refuses bodies that are too large", func() {
+		body := webhookBody(http.MethodDelete, time.Now())
+		body["sender"] = strings.Repeat("a", maxWebhookBodyBytes)
+
+		Expect(serve(http.MethodDelete, body).Code).To(Equal(http.StatusUnauthorized))
+	})
+
+	// The webhook secret allows every review app, so whoever has it may know which exist
+	It("tells that there is no such review app", func() {
+		body := webhookBody(http.MethodDelete, time.Now())
+		body["reviewAppName"] = "nonexistent"
+
+		rec := serve(http.MethodDelete, body)
+
+		Expect(rec.Code).To(Equal(http.StatusNotFound))
+		Expect(rec.Body.String()).To(Equal("review app not found: reviewappconfigs.reviewapps.william.nu \"nonexistent\" not found\n"))
+	})
+
 	It("accepts a signed request for its method shortly after it was signed", func() {
 		Expect(serve(http.MethodDelete, webhookBody(http.MethodDelete, time.Now().Add(-time.Minute))).Code).To(Equal(http.StatusOK))
 	})

@@ -24,6 +24,7 @@ spec:
             name: '{{ include "chart.fullname" . }}-webhook'
             port:
               number: 8080
-        path: /
-        pathType: Prefix
+        # The only path of the webhook, so that other requests don't reach it
+        path: /v1
+        pathType: Exact
 {{- end }}

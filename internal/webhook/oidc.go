@@ -29,8 +29,9 @@ type IDTokenVerifier struct {
 	// Audience is the audience that the action requests the ID tokens for
 	Audience string
 
-	mu       sync.Mutex
-	verifier *oidc.IDTokenVerifier
+	mu        sync.Mutex
+	transport *issuerTransport
+	verifier  *oidc.IDTokenVerifier
 }
 
 // githubClaims are the claims of a GitHub Actions ID token that authorize a deploy
@@ -50,6 +51,27 @@ type githubClaims struct {
 	// Ref is refs/pull/<number>/merge for pull request workflows, and the base branch, like
 	// refs/heads/main, once the pull request is merged
 	Ref string `json:"ref"`
+
+	// Actor is the user that triggered the workflow. It is only logged, like those below
+	Actor string `json:"actor"`
+
+	// WorkflowRef is the workflow, like octo-org/octo-repo/.github/workflows/deploy.yml@refs/pull/1/merge
+	WorkflowRef string `json:"workflow_ref"`
+
+	// RunID is the run of the workflow
+	RunID string `json:"run_id"`
+}
+
+// logValues are the claims that tell where a request is from, which GitHub vouches for
+func (c githubClaims) logValues() []any {
+	return []any{
+		"repository", truncate(c.Repository),
+		"actor", truncate(c.Actor),
+		"event", truncate(c.EventName),
+		"ref", truncate(c.Ref),
+		"workflow", truncate(c.WorkflowRef),
+		"run", truncate(c.RunID),
+	}
 }
 
 // discoveryTimeout limits how long the webhook waits for the issuer to describe its keys
@@ -65,8 +87,12 @@ func (v *IDTokenVerifier) getVerifier() (*oidc.IDTokenVerifier, error) {
 		return v.verifier, nil
 	}
 
+	if v.transport == nil {
+		v.transport = &issuerTransport{base: http.DefaultTransport, now: time.Now}
+	}
+
 	// The keys are fetched with this context later on, so it must not be canceled
-	ctx := oidc.ClientContext(context.Background(), &http.Client{Timeout: discoveryTimeout})
+	ctx := oidc.ClientContext(context.Background(), &http.Client{Transport: v.transport, Timeout: discoveryTimeout})
 	provider, err := oidc.NewProvider(ctx, v.Issuer)
 	if err != nil {
 		return nil, fmt.Errorf("discovering the ID token issuer %s: %w", v.Issuer, err)
@@ -96,21 +122,31 @@ func (v *IDTokenVerifier) verify(ctx context.Context, rawToken string) (githubCl
 	return claims, nil
 }
 
-// errForbidden is returned when an ID token doesn't allow a deploy
-var errForbidden = errors.New("forbidden")
+var (
+	// errForbidden is returned when an ID token doesn't allow a deploy
+	errForbidden = errors.New("forbidden")
+
+	// errRepositoryNotAllowed is returned when the ID token is from a repository that the
+	// ReviewAppConfig doesn't allow, which may not know whether the ReviewAppConfig exists
+	errRepositoryNotAllowed = errors.New("repository not allowed")
+)
+
+// allowsRepository reports whether the ReviewAppConfig allows deploys with the ID tokens of repository
+func allowsRepository(reviewApp *reviewapps.ReviewAppConfig, repository string) bool {
+	return slices.ContainsFunc(reviewApp.Spec.Repositories, func(allowed string) bool {
+		// GitHub repository names are case insensitive
+		return strings.EqualFold(allowed, repository)
+	})
+}
 
 // authorizeIDToken returns an error unless the ID token is from the pull request workflow of a
 // repository that the ReviewAppConfig allows, for the branch and pull request of the webhook.
 // It returns the number of the pull request that the token proves, which is 0 for a merged pull
 // request, whose token is for the branch that it was merged into instead of the pull request
 func authorizeIDToken(reviewApp *reviewapps.ReviewAppConfig, claims githubClaims, webhook WebhookBody, method string) (int, error) {
-	allowed := slices.ContainsFunc(reviewApp.Spec.Repositories, func(repository string) bool {
-		// GitHub repository names are case insensitive
-		return strings.EqualFold(repository, claims.Repository)
-	})
-	if !allowed {
+	if !allowsRepository(reviewApp, claims.Repository) {
 		return 0, fmt.Errorf("%w: the ReviewAppConfig %s does not allow deploys from %s, which can be added to its spec.repositories",
-			errForbidden, reviewApp.Name, claims.Repository)
+			errRepositoryNotAllowed, reviewApp.Name, claims.Repository)
 	}
 
 	if claims.EventName != "pull_request" {

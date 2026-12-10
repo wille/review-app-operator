@@ -81,6 +81,18 @@ webhook:
     parentRefs: []
     annotations: {}
 
+  # A NetworkPolicy that only lets the Ingress controller or Gateway connect to the webhook, so that
+  # review apps, which run the code of pull requests, can't
+  networkPolicy:
+    enabled: false
+    # The peers that may connect to the webhook
+    # - namespaceSelector:
+    #     matchLabels:
+    #       kubernetes.io/metadata.name: ingress-nginx
+    from: []
+    # The peers that may scrape its metrics, like the namespace of Prometheus
+    metricsFrom: []
+
   resources:
     limits:
       cpu: 500m

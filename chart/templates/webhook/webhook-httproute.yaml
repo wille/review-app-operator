@@ -19,10 +19,11 @@ spec:
   hostnames:
     - '{{ include "chart.webhookHost" . }}'
   rules:
+    # The only path of the webhook, so that other requests don't reach it
     - matches:
         - path:
-            type: PathPrefix
-            value: /
+            type: Exact
+            value: /v1
       backendRefs:
         - name: {{ include "chart.fullname" . }}-webhook
           port: 8080

@@ -285,6 +285,51 @@ jobs:
 - An ID token only deploys and deletes the review app of its own pull request, except the token of a merged pull request, which deletes the review app of its branch. A pull request from a fork gets a token for the repository it is opened in, with the branch name of the fork, so it can't replace or delete the review app of another pull request whose branch has the same name. If a closed pull request left its review app behind, a new pull request of the same branch is refused until that PullRequest is deleted.
 - Once every workflow deploys with ID tokens, set `webhook.acceptSecret: false` in the chart, so that the webhook secret can't deploy anymore and isn't created.
 
+#### Refused deploys
+
+Anyone can send requests to the webhook, and get a GitHub Actions ID token for a repository of their own. The webhook responds to all of them alike, so that they don't learn which ReviewAppConfigs exist:
+
+```
+Forbidden: there is no such review app, or its ReviewAppConfig doesn't allow deploys from the repository. The logs of the webhook tell why, for request 3f9c1b6e02d4
+```
+
+If one of your own workflows gets this, look up the request in the logs of the webhook. They tell why it was refused, and where it is from: the repository, user and run of the ID token, and the IP of the client. The `clientIP` is the last address of `X-Forwarded-For`, which the Ingress or Gateway adds. Clients inside the cluster can connect without it and send any, unless you [restrict access to the webhook](#restricting-access-to-the-webhook), so check the `remoteAddr` too.
+
+```bash
+$ kubectl logs --namespace review-app-operator-system --selector control-plane=webhook --tail=-1 | grep 3f9c1b6e02d4
+```
+
+`review_app_webhook_refused_total` counts the refused requests by `reason`:
+
+| Reason | Refused because |
+| --- | --- |
+| `unauthenticated` | It has no ID token, and no signature or the webhook secret is turned off |
+| `signature` | It isn't signed with the webhook secret |
+| `id_token` | Its ID token isn't valid, like one that is forged, has expired or is for another audience |
+| `review_app` | The ReviewAppConfig doesn't exist, or isn't in a namespace of the operator |
+| `repository` | The ReviewAppConfig doesn't allow the repository of its ID token |
+| `pull_request` | Its ID token isn't for the pull request that it deploys |
+| `replay` | It was made for another method, or more than 5 minutes ago |
+| `body`, `method` | It isn't a deploy |
+
+#### Restricting access to the webhook
+
+The Ingress and the HTTPRoute only route `/v1`, the path of the webhook. Review apps run the code of pull requests in the cluster, where they can connect to the webhook without them. `webhook.networkPolicy` only lets the Ingress controller or Gateway connect to the webhook, with a network plugin that supports NetworkPolicies:
+
+```yaml
+webhook:
+  networkPolicy:
+    enabled: true
+    from:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: ingress-nginx
+    metricsFrom:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: monitoring
+```
+
 #### Pull requests from forks
 
 A pull request from a fork can only deploy when GitHub gives its workflow an ID token or the webhook secret, which it doesn't by default. GitHub makes the write permissions of `pull_request` workflows from forks read only, and an ID token needs `id-token: write`:
@@ -378,6 +423,7 @@ The controller, forwarder and webhook serve their metrics on port 8082 at `/metr
 | `review_app_deleted_total` | controller | Review apps deleted after `deleteAfter` |
 | `review_app_deployments` | controller | Deployments by `state`, `running` or `scaled_down`, only reported by the leading replica |
 | `review_app_deploys_total` | webhook | Deploys by `result`: `succeeded`, `failed`, or `rejected` for their ID token |
+| `review_app_webhook_refused_total` | webhook | Requests that the webhook [refused](#refused-deploys), by `reason` |
 | `review_app_deploy_duration_seconds` | webhook | How long successful deploys took until the review app ran the new image |
 
 The metrics are labelled by `review_app_config` and `deployment`, the names of the ReviewAppConfig and its deployment, but never by branch. For example:
@@ -391,6 +437,9 @@ sum by (review_app_config) (increase(review_app_start_timeouts_total[1d]))
 
 # Running review apps
 sum by (review_app_config) (review_app_deployments{state="running"})
+
+# Requests with real ID tokens for review apps that their repository can't deploy, or that don't exist
+sum by (reason) (increase(review_app_webhook_refused_total{reason=~"repository|review_app"}[1d]))
 ```
 
 ## Releasing
