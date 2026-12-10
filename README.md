@@ -422,7 +422,7 @@ The controller, forwarder and webhook serve their metrics on port 8082 at `/metr
 | `review_app_scaled_total` | controller | Deployments that the controller started (`direction="up"`) and scaled down (`direction="down"`) |
 | `review_app_deleted_total` | controller | Review apps deleted after `deleteAfter` |
 | `review_app_deployments` | controller | Deployments by `state`, `running` or `scaled_down`, only reported by the leading replica |
-| `review_app_deploys_total` | webhook | Deploys by `result`: `succeeded`, `failed`, or `rejected` for their ID token |
+| `review_app_deploys_total` | webhook | Deploys by `result`: `succeeded`, `failed`, `canceled` when CI stopped waiting, like for the next push, or `rejected` for their ID token |
 | `review_app_webhook_refused_total` | webhook | Requests that the webhook [refused](#refused-deploys), by `reason` |
 | `review_app_deploy_duration_seconds` | webhook | How long successful deploys took until the review app ran the new image |
 

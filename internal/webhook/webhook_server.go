@@ -406,6 +406,13 @@ func (wh WebhookServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			number,
 			w,
 		)
+		if err != nil && errors.Is(r.Context().Err(), context.Canceled) {
+			// The client left, like a CI run that is canceled by the next push. The controller
+			// still deploys the review app
+			log.Info("Deploy canceled", "name", name)
+			deployed(metrics.DeployCanceled)
+			return
+		}
 		if err != nil {
 			// The status code can't be changed once the deployment progress has started
 			// streaming, so clients must check that the response ends with the review app URL

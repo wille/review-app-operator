@@ -54,7 +54,7 @@ var (
 	// Deploys counts the deploys of the webhook by their result
 	Deploys = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "review_app_deploys_total",
-		Help: "Deploys of the webhook, by result: succeeded, failed, or rejected for the ID token",
+		Help: "Deploys of the webhook, by result: succeeded, failed, canceled by the client, or rejected for the ID token",
 	}, []string{ReviewAppConfig, "result"})
 
 	// Refused counts the requests that the webhook refused by why, before they deployed anything
@@ -76,7 +76,10 @@ var (
 const (
 	DeploySucceeded = "succeeded"
 	DeployFailed    = "failed"
-	DeployRejected  = "rejected"
+	// DeployCanceled is a deploy that the client stopped waiting for, like a CI run that is canceled
+	// by the next push
+	DeployCanceled = "canceled"
+	DeployRejected = "rejected"
 )
 
 // The reasons that the webhook refuses requests for

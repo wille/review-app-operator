@@ -218,8 +218,8 @@ var _ = Describe("Deploy webhook", func() {
 		Expect(pr.Spec.Deployments).To(Equal(overrides))
 	})
 
-	// serve sends a webhook request with body, signed with the webhook secret
-	serve := func(method string, body map[string]any) *httptest.ResponseRecorder {
+	// serveContext sends a webhook request with body, signed with the webhook secret, until ctx is done
+	serveContext := func(ctx context.Context, method string, body map[string]any) *httptest.ResponseRecorder {
 		data, err := json.Marshal(body)
 		Expect(err).NotTo(HaveOccurred())
 
@@ -227,7 +227,7 @@ var _ = Describe("Deploy webhook", func() {
 		mac.Write(data)
 
 		// Don't wait for the full rollout timeout when a deployment never rolls out
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 
 		req := httptest.NewRequestWithContext(ctx, method, "/v1", bytes.NewReader(data))
@@ -237,6 +237,10 @@ var _ = Describe("Deploy webhook", func() {
 		WebhookServer{Client: c, PodReader: c, PodLogs: podLogs.CoreV1(), WebhookSecret: "secret"}.ServeHTTP(rec, req)
 
 		return rec
+	}
+
+	serve := func(method string, body map[string]any) *httptest.ResponseRecorder {
+		return serveContext(context.Background(), method, body)
 	}
 
 	webhookBody := func(signedMethod string, signedAt time.Time) map[string]any {
@@ -457,6 +461,64 @@ var _ = Describe("Deploy webhook", func() {
 			Expect(rec.Body.String()).To(ContainSubstring("Last logs of container \"web\" in pod app-web-feature-1:\nfake logs\n"))
 			Expect(lastLine(rec)).To(Equal(`Error deploying: deployment "app-web-feature" fails to start: ` +
 				`container "web" in pod app-web-feature-1 is crashing, it restarted 3 times and last exited with code 1 (Error)`))
+		})
+
+		It("only logs the progress of a rollout when it changes", func() {
+			logs := captureLogs()
+			deployment := rollingOutDeployment("nginx:2")
+			Expect(c.Create(context.Background(), deployment)).To(Succeed())
+
+			go func() {
+				defer GinkgoRecover()
+				time.Sleep(2500 * time.Millisecond)
+				deployment.Status.UpdatedReplicas = 0
+				Expect(c.Status().Update(context.Background(), deployment)).To(Succeed())
+			}()
+
+			Expect(deploy(4500*time.Millisecond, "nginx:2")).To(MatchError(context.DeadlineExceeded))
+
+			status := func(status string) any {
+				return And(HaveKeyWithValue("deployment", "app-web-feature"), HaveKeyWithValue("status", status))
+			}
+			Expect(logs.all("Deployment in progress")).To(HaveExactElements(
+				status(`Waiting for deployment "app-web-feature" rollout to finish: 0 of 1 updated replicas are available...`),
+				status(`Waiting for deployment "app-web-feature" rollout to finish: 0 out of 1 new replicas have been updated...`),
+			))
+		})
+
+		// result deploys until the context is done, and returns by how much the deploys of each result increased
+		result := func(ctx context.Context) map[string]float64 {
+			results := map[string]float64{}
+			for _, result := range []string{metrics.DeploySucceeded, metrics.DeployFailed, metrics.DeployCanceled} {
+				results[result] = -testutil.ToFloat64(metrics.Deploys.WithLabelValues("app", result))
+			}
+			serveContext(ctx, http.MethodPost, webhookBody(http.MethodPost, time.Now()))
+			for result := range results {
+				results[result] += testutil.ToFloat64(metrics.Deploys.WithLabelValues("app", result))
+			}
+			return results
+		}
+
+		It("doesn't count a deploy that CI cancels as failed", func() {
+			logs := captureLogs()
+			Expect(c.Create(context.Background(), rollingOutDeployment("nginx:2"))).To(Succeed())
+
+			ctx, cancel := context.WithCancel(context.Background())
+			time.AfterFunc(1500*time.Millisecond, cancel)
+
+			Expect(result(ctx)).To(Equal(map[string]float64{metrics.DeploySucceeded: 0, metrics.DeployFailed: 0, metrics.DeployCanceled: 1}))
+			Expect(logs.all("Deploy canceled")).To(HaveLen(1))
+			Expect(logs.String()).NotTo(ContainSubstring(`"error"`))
+
+			By("deploying the review app still")
+			Expect(getPullRequest().Spec.ImageName).To(Equal("nginx:2"))
+		})
+
+		It("counts a deploy that fails", func() {
+			Expect(c.Create(context.Background(), rollingOutDeployment("nginx:2"))).To(Succeed())
+			Expect(c.Create(context.Background(), pod("nginx:2", crashLooping(3)))).To(Succeed())
+
+			Expect(result(context.Background())).To(Equal(map[string]float64{metrics.DeploySucceeded: 0, metrics.DeployFailed: 1, metrics.DeployCanceled: 0}))
 		})
 
 		It("gives a crashing pod a chance to start", func() {

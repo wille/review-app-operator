@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -171,6 +172,10 @@ func waitForRollout(
 	w http.ResponseWriter,
 ) error {
 	attempts := 0
+
+	// The last status of each deployment in the logs, which only have the changes
+	logged := map[string]string{}
+
 	for {
 		finished := true
 
@@ -219,12 +224,18 @@ func waitForRollout(
 
 			if !done {
 				finished = false
-				log.Info("Deployment in progress: " + status)
+				if logged[deploymentName] != status {
+					logged[deploymentName] = status
+					log.Info("Deployment in progress", "deployment", deploymentName, "status", strings.TrimSpace(status))
+				}
 
 				failure, err := pods.failure(ctx, &deployment, deploymentSpec.TargetContainerName, pr.Spec.ImageName)
 				if err != nil {
-					// Keep waiting for the rollout, like before the pods could be inspected
-					log.Error(err, "Failed to inspect the pods", "deployment", deploymentName)
+					// Keep waiting for the rollout, like before the pods could be inspected. They
+					// can't be once the client left
+					if ctx.Err() == nil {
+						log.Error(err, "Failed to inspect the pods", "deployment", deploymentName)
+					}
 				} else if failure != nil {
 					if failure.logs != "" {
 						writeFlush(w, fmt.Sprintf("Last logs of container %q in pod %s:\n%s\n", failure.container, failure.pod, failure.logs))

@@ -15,7 +15,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -789,21 +788,29 @@ func captureLogs() *capturedLogs {
 	return logs
 }
 
-// last returns the values of the last line with the message
-func (l *capturedLogs) last(message string) map[string]any {
+// all returns the values of every line with the message
+func (l *capturedLogs) all(message string) []map[string]any {
 	GinkgoHelper()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	for _, line := range slices.Backward(l.lines) {
+	var all []map[string]any
+	for _, line := range l.lines {
 		var values map[string]any
 		Expect(json.Unmarshal([]byte(line), &values)).To(Succeed())
 		if values["msg"] == message {
-			return values
+			all = append(all, values)
 		}
 	}
-	Fail("not logged: " + message)
-	return nil
+	return all
+}
+
+// last returns the values of the last line with the message
+func (l *capturedLogs) last(message string) map[string]any {
+	GinkgoHelper()
+	all := l.all(message)
+	Expect(all).NotTo(BeEmpty(), "not logged: "+message)
+	return all[len(all)-1]
 }
 
 func (l *capturedLogs) String() string {
