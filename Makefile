@@ -71,12 +71,14 @@ test: manifests generate fmt vet setup-envtest ## Run tests.
 # in the current kube context. Kind writes its kubeconfig to bin/ and leaves ~/.kube/config alone.
 KIND ?= kind
 KIND_CLUSTER ?= review-app-operator-test-e2e
+# The node image decides the Kubernetes version of a Kind cluster that is created, Kind's default when empty
+KIND_NODE_IMAGE ?=
 KIND_KUBECONFIG ?= $(LOCALBIN)/kind-$(KIND_CLUSTER).kubeconfig
 
 .PHONY: test-e2e
 test-e2e: $(LOCALBIN) ## Run the e2e tests in a Kind cluster of their own, creating it when missing.
 	@command -v $(KIND) >/dev/null 2>&1 || { echo "Kind is not installed: https://kind.sigs.k8s.io/docs/user/quick-start/#installation"; exit 1; }
-	@$(KIND) get clusters 2>/dev/null | grep -qx "$(KIND_CLUSTER)" || $(KIND) create cluster --name "$(KIND_CLUSTER)" --kubeconfig "$(KIND_KUBECONFIG)"
+	@$(KIND) get clusters 2>/dev/null | grep -qx "$(KIND_CLUSTER)" || $(KIND) create cluster --name "$(KIND_CLUSTER)" --kubeconfig "$(KIND_KUBECONFIG)" $(if $(KIND_NODE_IMAGE),--image "$(KIND_NODE_IMAGE)")
 	KIND_CLUSTER="$(KIND_CLUSTER)" go test -tags e2e ./test/e2e/ -timeout 30m -v -ginkgo.v
 
 .PHONY: cleanup-test-e2e

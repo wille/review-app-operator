@@ -7,10 +7,23 @@ permissions:
 
 jobs:
   e2e:
-    name: Smoke test in Kind
+    name: Smoke test in Kind (Kubernetes ${{ matrix.kubernetes }})
     # The runner image has Kind, Helm, kubectl and Docker
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Every version that Kubernetes supports and Kind has a node image for. The images are
+        # listed, with their digests, in the release notes of the runner image's Kind version:
+        # https://github.com/kubernetes-sigs/kind/releases
+        include:
+          - kubernetes: "1.35"
+            image: kindest/node:v1.35.8@sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0
+          - kubernetes: "1.36"
+            image: kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed
+          - kubernetes: "1.37"
+            image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -18,3 +31,5 @@ jobs:
           go-version-file: go.mod
       # Builds the operator image, installs the chart in a Kind cluster of its own and visits a review app
       - run: make test-e2e
+        env:
+          KIND_NODE_IMAGE: ${{ matrix.image }}
